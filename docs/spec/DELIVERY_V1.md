@@ -28,6 +28,8 @@ hash 包含业务 envelope，排除 OTel 外壳和 received_at。
 固定 envelope 字段：schema_version=1、record_id UUID、kind、occurred_at UTC ISO Z、stack_id、project_id、version、build_id、install_id UUID、process_session_id UUID、feature_id、payload。
 身份字段非空，上限 128 字符；metric/tag 字段名 64 字符，tag 字符串 256 字符；results/tags 各最多 32。拒绝未知字段。health feature_id=null，usage/result 必须非空。
 
+跨 Python/JSON/浏览器的整数范围固定为 ±(2^53-1)，计数和序列为该范围内非负整数；数值 tag 的绝对值也不得超出此范围，超大标识应显式用字符串。Metric 浮点值可为任意有限 IEEE-754 数，差值或比例溢出时不可计算，不产生无限百分比。超界采集值保留为无效记录和问题，不截断/舍入为另一条件。
+
 - usage_snapshot payload：day(YYYY-MM-DD)、sequence 正整数、started/succeeded/failed 非负整数、duration_ms_sum 有限非负数、last_called_at UTC。完成数不得大于 started。key=(stack,project,build,install,session,feature,day)。新序列累计不回退；同 key/sequence 异 payload 冲突；旧 sequence 不覆盖新值。开始 UTC 日归桶，跨日结束回写开始日。
 - evaluation_result payload：call_id UUID、values 数值字典、metrics 描述字典(label/unit/direction/baseline)、tags 标量字典、comparison_keys 字符串数组、valid bool、issues 字符串数组。缺失/非法/NaN/Inf 不填零，valid=false 保留有效项与问题；成功返回后每次独立记录。
 - telemetry_health payload：sequence、queue_records、queue_bytes、dropped_records、quarantined_records、last_error_code(null/固定错误代码)。最新 key=(stack,project,install)，sequence SQLite 事务跨进程递增；掉弃/隔离持久累计，session 仅来源。queue 仅当前 namespace 业务 outbox，不含 health；health 可合并。
@@ -38,10 +40,12 @@ hash 包含业务 envelope，排除 OTel 外壳和 received_at。
 
 首次入口和结果立即尝试 SQLite 事务；累计每 5 秒/1000 次变化检查点；发送每 30 秒/阈值，首次启用唤醒。
 载荷预算 50 MiB/7 天；SQLite/WAL 有维护上限；先合并过时快照，再确定性淘汰并计数。
+载荷策略按 (stack,project) 持久保存并隔离；同 namespace 冲突策略明确报错，维护 CLI 不覆盖策略。每 stack SQLite 数据库最大 256 MiB，WAL 达 16 MiB 时尝试检查点，无法收缩则停止继续写入并诊断；这是压力门槛，单次事务可暂时超过。只用本地 PID/create_time 验证进程结束后清理累计状态，不将这些本地元数据上传。
 并发领取租约及到期恢复，DB busy 有界；遥测失败不替换业务返回/异常。import/off/dev-source 零请求/usage。
 
 ACK 仅当官方 exporter SUCCESS 且公开 requests.Session response hook 验证 HTTP 200、application/x-protobuf、合法 ExportTraceServiceResponse 且无 partial_success。
 仅对直达参考接收端承诺事务 ACK；Collector 不能沿用此保证。
+禁止自动跟随 HTTP 重定向；3xx 不确认、不向 Location 转发正文或凭据。
 partial_success 保留原 ID，诊断并有界重试；400/409/413 原子批次错误有界二分、单条隔离；401/403 暂停 endpoint 并保留；429/5xx/网络未知错误指数退避+jitter。不能只因 FAILURE 判永久错误。
 服务端 commit 后 ACK，DB 错误不返 200；OTLP 错误用 google.rpc.Status protobuf。
 
@@ -49,6 +53,7 @@ partial_success 保留原 ID，诊断并有界重试；400/409/413 原子批次�
 
 create_app(database_path, *, ingest_token=None, query_token=None)。
 POST /v1/traces；GET /healthz；GET /api/v1/usage、/api/v1/results、/api/v1/export；GET /、/assets 提供打包静态 Web。
+接收端每实例令牌桶 10 请求/秒、突发 64，最多 8 个并发接收；鉴权后、读取 body 前准入，超限返回 OTLP 429 和 Retry-After；不占查询额度。
 
 通用筛选 stack/project/feature/version/from/to。日期仅 YYYY-MM-DD，UTC 整日 [from,to)，默认 [today-6,tomorrow)，最大 366 天。未知参数、非法日期/分页/窗口 422；未知筛选值 200 空集。
 results limit 默认 50 上限 200，offset>=0；occurred_at DESC、record_id 稳定排序。查询错误 {error:{code,message,details},request_id}。

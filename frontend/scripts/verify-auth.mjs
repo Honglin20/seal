@@ -1,0 +1,41 @@
+import { chromium, expect } from '@playwright/test';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+const root=resolve('..'),out=resolve(root,'artifacts/frontend');await mkdir(out,{recursive:true});
+const socket=createServer();socket.listen(0,'127.0.0.1');await once(socket,'listening');const port=socket.address().port;await new Promise(r=>socket.close(r));
+const token=randomBytes(24).toString('hex');const base='http://127.0.0.1:'+port;
+const python=process.env.SEAL_PYTHON||resolve(root,'.venv-cage/Scripts/python.exe');
+const runCwd=resolve(root,'.work/frontend-auth');await mkdir(runCwd,{recursive:true});
+const serverEnv={...process.env,FRONTEND_TEST_QUERY_TOKEN:token};
+if(process.env.SEAL_PYTHON)delete serverEnv.PYTHONPATH;else serverEnv.PYTHONPATH=resolve(root,'src');
+const child=spawn(python,['-m','seal','serve','--port',String(port),'--database',resolve(runCwd,'server.sqlite3'),'--query-token-env','FRONTEND_TEST_QUERY_TOKEN'],{cwd:runCwd,env:serverEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
+let diagnostics='',serviceClosed=false;child.on('close',()=>{serviceClosed=true;});child.stdout.on('data',v=>diagnostics+=v);child.stderr.on('data',v=>diagnostics+=v);
+let browser;
+const evidence={at:new Date().toISOString(),base,checks:[]};
+try{
+ let ready=false;for(let i=0;i<100;i++){if(child.exitCode!==null)throw Error('Service exited: '+diagnostics);try{const r=await fetch(base+'/healthz');if(r.ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,100));}
+ if(!ready)throw Error('Service did not become ready');
+ browser=await chromium.launch({headless:true,channel:process.env.SEAL_BROWSER_CHANNEL||(process.platform==='win32'?'chrome':undefined)});
+ const page=await browser.newPage({viewport:{width:1280,height:900}});
+ await page.goto(base);await expect(page.getByText('查询需要授权',{exact:true})).toBeVisible();
+ await page.screenshot({path:resolve(out,'authentication-required.png'),fullPage:true});
+ await page.getByLabel('查询令牌',{exact:true}).fill(token);await page.getByRole('button',{name:'使用令牌查询'}).click();
+ await expect(page.getByTestId('calls')).toHaveText('0');evidence.checks.push('real 401 followed by authenticated query');
+ const requestPromise=page.waitForRequest(r=>r.url().includes('/api/v1/export'));
+ const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'导出 CSV'}).click();
+ const request=await requestPromise;expect(request.headers().authorization==='Bearer '+token).toBe(true);
+ const download=await downloadPromise;await download.saveAs(resolve(out,'authenticated-usage.csv'));evidence.checks.push('CSV uses Authorization header');
+ expect(page.url().includes(token)).toBe(false);
+ const storage=await page.evaluate(()=>({local:Object.values(localStorage),session:Object.values(sessionStorage)}));expect(storage).toEqual({local:[],session:[]});
+ evidence.checks.push('token absent from URL/localStorage/sessionStorage');
+ await page.reload();await expect(page.getByText('查询需要授权',{exact:true})).toBeVisible();evidence.checks.push('reload discards memory token');
+ await page.getByLabel('查询令牌',{exact:true}).fill(token);await page.getByRole('button',{name:'使用令牌查询'}).click();await expect(page.getByTestId('calls')).toHaveText('0');
+ const stopped=once(child,'close');child.kill();await stopped;
+ await page.getByRole('button',{name:'刷新',exact:true}).click();await expect(page.getByRole('alert')).toContainText('无法连接服务');
+ await page.screenshot({path:resolve(out,'network-error.png'),fullPage:true});evidence.checks.push('stopped real server produces actionable error state');
+ await writeFile(resolve(out,'auth-evidence.json'),JSON.stringify(evidence,null,2));console.log(JSON.stringify(evidence,null,2));
+}finally{if(browser)await browser.close();if(!serviceClosed){const stopped=once(child,'close');child.kill();await stopped;}}

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=75", "wheel>=0.45"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seal-toolkit"
+version = "0.1.0"
+description = "Selective Python compilation and durable, explicit algorithm usage telemetry"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "opentelemetry-sdk>=1.45,<1.46",
+  "opentelemetry-exporter-otlp-proto-http>=1.45,<1.46",
+  "opentelemetry-proto>=1.45,<1.46",
+  "requests>=2.32,<3",
+  "platformdirs>=4,<5",
+  "psutil>=6,<8",
+]
+
+[project.optional-dependencies]
+build = ["Cython>=3.0,<4", "setuptools>=75", "wheel>=0.45", "build>=1.2,<2", "tomlkit>=0.13,<1", "packaging>=24"]
+ci = ["seal-toolkit[build]", "cibuildwheel>=3.4,<4"]
+server = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "googleapis-common-protos>=1.60,<2"]
+test = ["seal-toolkit[build,server]", "pytest>=8,<10", "httpx>=0.27,<1", "ruff>=0.9"]
+
+[project.scripts]
+seal = "seal.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"seal.server" = ["static/*", "static/assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
