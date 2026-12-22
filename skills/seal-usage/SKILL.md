@@ -5,7 +5,7 @@ description: 使用 SEAL 为现有 Python 算法库接入装饰器遥测、选�
 
 # SEAL 使用
 
-先读取 [接口与使用规范](references/api.md)。涉及构建、发行或接入已有工程时再读 [构建流程](references/building.md)。
+先读取 [接口与使用规范](references/api.md)。涉及构建、发行或接入已有工程时再读 [构建流程](references/building.md)。若需要**零改业务源码、Nuitka 整包单 `.so` 编译、多库 `import`/算法监控与 `pip install -e .` 发布**，请直接使用配套的 [seal-release](../seal-release/SKILL.md)。
 
 从用户工程现状开始：检查 pyproject.toml、包布局、公开入口、需要保护的模块和评测返回字段。SEAL v0.1 只接入声明式 setuptools 的普通 src-layout 包；不要静默重写不支持的 backend、setup.py、namespace 或动态元数据。
 
