@@ -46,12 +46,35 @@ def parser():
     flush = telemetry.add_parser("flush")
     flush.add_argument("--state-dir")
     flush.add_argument("--timeout", type=float, default=3.0)
-    serve = commands.add_parser("serve", help="Run the local reference receiver and analytics Web")
+    release_init = commands.add_parser(
+        "release-init",
+        help="Generate a declarative seal.toml without modifying library source files",
+    )
+    release_init.add_argument("path", nargs="?", default=".")
+    release_init.add_argument("--package", required=True)
+    release_init.add_argument("--name")
+    release_init.add_argument("--stack", default="default")
+    release_init.add_argument("--target", action="append", dest="targets", default=[])
+    release_init.add_argument("--endpoint", default="http://127.0.0.1:4318/v1/records")
+    release_init.add_argument("--config")
+    release = commands.add_parser(
+        "release",
+        help="Zero-touch instrument, compile selected subpackages, and package wheel/release-tree",
+    )
+    release.add_argument("path", nargs="?", default=".")
+    release.add_argument("--config")
+    release.add_argument("--outdir")
+    serve = commands.add_parser("serve", help="Run the reference receiver and analytics Web")
     serve.add_argument("--database", default="seal-server.sqlite3")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=4318)
     serve.add_argument("--ingest-token-env", default="SEAL_INGEST_TOKEN")
     serve.add_argument("--query-token-env", default="SEAL_QUERY_TOKEN")
+    serve.add_argument(
+        "--allow-public-ingest",
+        action="store_true",
+        help="Allow unauthenticated ingest on non-loopback hosts while keeping query token required",
+    )
     return root
 
 
@@ -80,6 +103,25 @@ def main(argv=None):
             from seal.building.ci import init_ci
 
             result = {"workflow": str(init_ci(args.path, args.provider))}
+        elif args.command == "release-init":
+            from seal.release import init_release_config
+
+            cfg_path = init_release_config(
+                args.path,
+                package=args.package,
+                name=args.name,
+                stack=args.stack,
+                targets=args.targets,
+                endpoint=args.endpoint,
+                output_path=args.config,
+            )
+            result = {"config": str(cfg_path)}
+        elif args.command == "release":
+            from seal.release import release_project
+
+            result = release_project(
+                args.path, config_path=args.config, out_dir=args.outdir
+            ).to_dict()
         elif args.command == "telemetry":
             from seal.runtime.maintenance import flush_pending, queue_status
 
@@ -104,10 +146,17 @@ def main(argv=None):
                 local = ipaddress.ip_address(args.host).is_loopback
             except ValueError:
                 local = args.host == "localhost"
-            if not local and not (ingest and query):
-                raise ValueError(
-                    "non-loopback serving requires separate ingest and query token environment variables"
-                )
+            if not local:
+                if args.allow_public_ingest:
+                    if not query:
+                        raise ValueError(
+                            "non-loopback serving with --allow-public-ingest still requires a query token environment variable"
+                        )
+                    ingest = None
+                elif not (ingest and query):
+                    raise ValueError(
+                        "non-loopback serving requires separate ingest and query token environment variables"
+                    )
             if ingest and query and ingest == query:
                 raise ValueError("ingest and query tokens must be different")
             uvicorn.run(

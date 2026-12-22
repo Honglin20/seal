@@ -66,12 +66,7 @@ def _authorized(request: Request, token: str | None) -> bool:
     return hmac.compare_digest(supplied.encode("utf-8"), ("Bearer " + token).encode("utf-8"))
 
 
-async def _body(request: Request) -> bytes:
-    if (
-        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        != "application/x-protobuf"
-    ):
-        raise IngestError("content type must be application/x-protobuf", 415)
+async def _raw_body(request: Request) -> bytes:
     length = request.headers.get("content-length")
     if length is not None:
         try:
@@ -105,6 +100,24 @@ async def _body(request: Request) -> bytes:
     elif encoding != "identity":
         raise IngestError("unsupported content encoding", 415)
     return raw
+
+
+async def _body(request: Request) -> bytes:
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/x-protobuf"
+    ):
+        raise IngestError("content type must be application/x-protobuf", 415)
+    return await _raw_body(request)
+
+
+async def _json_body(request: Request) -> bytes:
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+    ):
+        raise IngestError("content type must be application/json", 415)
+    return await _raw_body(request)
 
 
 def _json_object(pairs: list[tuple]) -> dict:
@@ -152,6 +165,24 @@ def decode_records(raw: bytes) -> list[dict]:
         return records
     except (DecodeError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise IngestError("invalid OTLP/SEAL batch: " + str(exc)[:256]) from exc
+
+
+def decode_json_records(raw: bytes) -> list[dict]:
+    """Decode a lightweight JSON batch of SEAL records atomically."""
+    try:
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_json_object,
+            parse_constant=_invalid_constant,
+        )
+        if not isinstance(payload, dict) or set(payload) != {"records"}:
+            raise ValueError("JSON body must be an object with a single 'records' list")
+        items = payload["records"]
+        if not isinstance(items, list):
+            raise TypeError("'records' must be a JSON array")
+        return [validate_record(item) for item in items]
+    except (UnicodeError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise IngestError("invalid JSON/SEAL batch: " + str(exc)[:256]) from exc
 
 
 def _parameters(request: Request) -> dict[str, str]:
@@ -217,6 +248,39 @@ def create_app(
         return Response(
             ExportTraceServiceResponse().SerializeToString(), media_type="application/x-protobuf"
         )
+
+    @app.post("/v1/records")
+    async def ingest_json(request: Request):
+        if not _authorized(request, ingest_token):
+            return _json_error(401, "UNAUTHORIZED", "invalid ingest credentials")
+        admission = app.state.ingest_admission
+        decision = admission.acquire()
+        if not decision.allowed:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "RATE_LIMITED",
+                        "message": "ingest capacity exceeded; retry later",
+                    }
+                },
+                status_code=429,
+                headers={"Retry-After": str(decision.retry_after), "Cache-Control": "no-store"},
+            )
+        try:
+            records = decode_json_records(await _json_body(request))
+            await run_in_threadpool(app.state.store.ingest, records)
+        except IngestError as exc:
+            return _json_error(exc.status, "INVALID_BATCH", str(exc))
+        except RecordConflict as exc:
+            return _json_error(409, "CONFLICT", str(exc))
+        except ValueError as exc:
+            return _json_error(400, "INVALID_RECORD", str(exc)[:256])
+        except sqlite3.Error as exc:
+            log.warning("SEAL ingest database failure (%s)", type(exc).__name__)
+            return _json_error(503, "DATABASE_UNAVAILABLE", "database temporarily unavailable")
+        finally:
+            admission.release()
+        return JSONResponse({"accepted": len(records)}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/usage")
     def usage_query(request: Request):

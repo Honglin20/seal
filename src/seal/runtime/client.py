@@ -290,8 +290,14 @@ class Client:
         self._seal()
         if not self._batches and not self._unreported_drops:
             return True
+        budget = None if deadline is None else max(0.0, deadline - time.monotonic())
+        initializing = self._box is None
         if not self._ensure(force=force):
             return False
+        if initializing and budget is not None:
+            # Cold SQLite creation (WAL + schema) on Linux fsync disks can consume
+            # the entire 50ms budget before the first commit even begins.
+            deadline = time.monotonic() + budget
         selected = 0
         try:
             with self._diagnostic_lock:
